@@ -81,10 +81,10 @@ function context(overrides: Partial<Parameters<typeof dispatchToolCall>[2]> = {}
   };
 }
 
-test("the registry exposes exactly the five narrow read-only declarations", () => {
+test("the registry exposes exactly the six narrow read-only declarations", () => {
   const registry = createChatToolRegistry(sources);
   assert.deepEqual(CHAT_TOOL_NAMES, [
-    "search_knowledge", "get_cv_timeline", "get_project_details", "list_articles", "get_contact_options",
+    "search_knowledge", "get_cv_timeline", "get_project_details", "get_article_details", "list_articles", "get_contact_options",
   ]);
   assert.deepEqual(registry.declarations.map((declaration) => declaration.name), [...CHAT_TOOL_NAMES]);
   for (const declaration of CHAT_TOOL_DECLARATIONS) {
@@ -103,15 +103,49 @@ test("each tool is dependency-injected, typed, and citation-bearing", async () =
     { name: "search_knowledge", args: { query: "demo", locale: "en" } },
     { name: "get_cv_timeline", args: { locale: "en" } },
     { name: "get_project_details", args: { slug: "demo", locale: "en" } },
+    { name: "get_article_details", args: { slug: "article", locale: "en" } },
     { name: "list_articles", args: { locale: "tr" } },
     { name: "get_contact_options", args: { locale: "en" } },
   ] as const;
-  for (const [index, request] of cases.entries()) {
-    const result = await dispatchToolCall(registry, request, context({ completedToolCalls: index }));
+  for (const request of cases) {
+    const result = await dispatchToolCall(registry, request, context({ completedToolCalls: 0 }));
     assert.equal(result.name, request.name);
     assert.ok(result.outputBytes > 0);
     assert.ok(Array.isArray((result.result as { citations: unknown[] }).citations));
   }
+});
+
+test("article details strip WordPress HTML, bound long bodies under 12KB, and use localized routes", async () => {
+  const longParagraph = "<p>Counts vs rates &amp; fair denominators across locations.</p>".repeat(400);
+  const registry = createChatToolRegistry({
+    ...sources,
+    async getArticle(slug) {
+      return {
+        slug,
+        format: "html",
+        content: `<style>.x{color:red}</style><h2>Headline</h2>${longParagraph}<script>alert(1)</script>`,
+        frontmatter: { title: "Counts vs Rates", description: "Denominator guide", date: "2026-10-01" },
+      };
+    },
+  });
+  const enResult = await dispatchToolCall(registry, {
+    name: "get_article_details",
+    args: { slug: "counts-vs-rates", locale: "en" },
+  }, context());
+  assert.equal(enResult.name, "get_article_details");
+  assert.ok(enResult.outputBytes <= 12 * 1024);
+  const article = (enResult.result as { article: { details: string; citation: { url: string } } }).article;
+  assert.equal(article.citation.url, "https://johnserra.com/blog/counts-vs-rates");
+  assert.doesNotMatch(article.details, /<p>|<style>|<script>|alert\(1\)/i);
+  assert.match(article.details, /Counts vs rates & fair denominators/);
+  assert.ok(article.details.endsWith("…"));
+
+  const trResult = await dispatchToolCall(registry, {
+    name: "get_article_details",
+    args: { slug: "counts-vs-rates", locale: "tr" },
+  }, context());
+  const trArticle = (trResult.result as { article: { citation: { url: string } } }).article;
+  assert.equal(trArticle.citation.url, "https://johnserra.com/tr/blog/counts-vs-rates");
 });
 
 test("project citations use the localized public project route", async () => {

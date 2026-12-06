@@ -29,6 +29,7 @@ import {
 import { ToolDispatchError, type ToolExecutionLogger } from "./tools";
 import { classifySocialIntent, staticSocialResponse, type SocialIntent } from "./social-intent";
 import { isRestrictedPublicConversation, PUBLIC_PROFESSIONAL_BOUNDARY } from "./public-boundaries";
+import { formatPageContextInstruction, type ResolvedPageContext } from "./page-context";
 
 export type AgentStopReason =
   | "static_completion"
@@ -97,6 +98,7 @@ export interface AgentLoopOptions {
   correlationId: string;
   logger?: ToolExecutionLogger;
   onAgentTrace?: (trace: AgentTraceSummary) => void;
+  pageContext?: ResolvedPageContext | null;
 }
 
 interface AgentStats {
@@ -262,10 +264,21 @@ const INTERPRETIVE_REQUEST_INSTRUCTION = "Interpretive-request rule: a compariso
 const PROFESSIONAL_INQUIRY_INSTRUCTION = `Professional-inquiry rule: for questions about John's capabilities ("Can John build/create/help with X?"), teaching, services, or present availability, emit AT MOST 3 total tool calls in Round 1: get_cv_timeline (which covers professional history and project summaries including CareerTalkLab), search_knowledge (for published articles, tutorials, or projects demonstrating that exact skill or topic), and—unless restricted by the public-boundary rule—get_contact_options for an optional visitor-initiated inquiry. Never emit 4 or more tool calls in a turn (3 is a hard cap). The inspector may mark evidence sufficient for a helpful qualified answer when documented CV experience and/or published articles demonstrate relevant capability, even if current availability, scope, or prior work for a specific project is not documented. When the evidence supports the capability on a non-restricted topic, start with a clear qualified yes grounded in both cited CV experience and cited published articles/projects (summarize what the articles teach or demonstrate rather than reciting toy tutorial sample numbers), state that scope and current availability are unconfirmed unless fresh evidence establishes them, and invite the visitor to reach out through a freshly retrieved cited public contact option (such as the contact form) to discuss scope and possibilities. Never claim John currently teaches, accepts work, will respond, or has been contacted or booked without evidence. If experience itself is unsupported, do not invent it. This rule does not add contact prompts to unrelated requests. ${PUBLIC_PROFESSIONAL_BOUNDARY}`;
 const RESTRICTED_TOPIC_OVERRIDE_INSTRUCTION = `Restricted-topic enforcement: this conversation mentions a restricted parking, property-management, or real-estate-operations topic. ${PUBLIC_PROFESSIONAL_BOUNDARY} Override any general capability or contact-invitation guidance: do NOT suggest contacting John, do NOT mention a contact form, email, or LinkedIn, do NOT offer consulting/audits/building services, and do NOT say John can build a parking report for the visitor. Provide only factual past employment history from the reviewed CV and/or general educational information from published articles.`;
 
-function inquiryInstructionFor(messages: readonly ChatMessage[]): string {
-  return isRestrictedPublicConversation(messages)
+function isRestrictedConversationWithContext(
+  messages: readonly ChatMessage[],
+  pageContext?: ResolvedPageContext | null,
+): boolean {
+  return isRestrictedPublicConversation(messages) || pageContext?.restricted === true;
+}
+
+function inquiryInstructionFor(messages: readonly ChatMessage[], pageContext?: ResolvedPageContext | null): string {
+  return isRestrictedConversationWithContext(messages, pageContext)
     ? RESTRICTED_TOPIC_OVERRIDE_INSTRUCTION
     : PROFESSIONAL_INQUIRY_INSTRUCTION;
+}
+
+function pageContextInstructionFor(pageContext?: ResolvedPageContext | null): string {
+  return pageContext ? ` ${formatPageContextInstruction(pageContext)}` : "";
 }
 
 function citationAuthorityInstruction(evidence: readonly EvidenceRecord[]): string {
@@ -457,18 +470,20 @@ function selectionRequest(
   evidence: readonly EvidenceRecord[],
   queryHint: string | null,
   failures: readonly { tool: string; category: string }[],
+  pageContext?: ResolvedPageContext | null,
 ): GenerationRequest {
   const request = buildGenerationRequest(messages, locale, "");
   const context = evidence.length
     ? `Accepted public evidence packet:\n${evidencePacket(evidence, failures)}`
     : "No evidence has been accepted yet.";
   const hint = queryHint ? `Use this explicit retrieval query when formulating the next call: ${queryHint}` : "Formulate the narrowest retrieval query needed for the user request.";
-  const plannerRequest = appendInstruction(request, `You are an internal bounded retrieval planner. Interpret the request and select only approved read-only functions (at most 3 total calls). ${FOLLOWUP_BOUNDARY_INSTRUCTION} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages)} ${SOURCE_BOUNDARY_INSTRUCTION} ${hint} ${context} Return function calls only; never answer the user and never emit internal reasoning.`);
+  const restricted = isRestrictedConversationWithContext(messages, pageContext);
+  const plannerRequest = appendInstruction(request, `You are an internal bounded retrieval planner. Interpret the request and select only approved read-only functions (at most 3 total calls). ${FOLLOWUP_BOUNDARY_INSTRUCTION}${pageContextInstructionFor(pageContext)} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages, pageContext)} ${SOURCE_BOUNDARY_INSTRUCTION} ${hint} ${context} Return function calls only; never answer the user and never emit internal reasoning.`);
   return {
     ...plannerRequest,
     config: {
       ...plannerRequest.config,
-      tools: [{ functionDeclarations: isRestrictedPublicConversation(messages)
+      tools: [{ functionDeclarations: restricted
         ? registry.declarations.filter((declaration) => declaration.name !== "get_contact_options")
         : [...registry.declarations] }],
       toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.ANY } },
@@ -479,19 +494,19 @@ function selectionRequest(
   };
 }
 
-function inspectionRequest(messages: ChatMessage[], locale: Locale, evidence: readonly EvidenceRecord[], failures: readonly { tool: string; category: string }[]): GenerationRequest {
+function inspectionRequest(messages: ChatMessage[], locale: Locale, evidence: readonly EvidenceRecord[], failures: readonly { tool: string; category: string }[], pageContext?: ResolvedPageContext | null): GenerationRequest {
   const request = buildGenerationRequest(messages, locale, "");
-  return noToolsConfig(appendInstruction(request, `You are an internal evidence inspector. Inspect only the accepted public evidence packet below against the user's request. ${FOLLOWUP_BOUNDARY_INSTRUCTION} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages)} ${SOURCE_BOUNDARY_INSTRUCTION} Return exactly JSON with keys status and query. Set status to sufficient only when the packet supports a concise cited answer; otherwise set insufficient and provide one rewritten retrieval query. Never answer the user.\n${evidencePacket(evidence, failures)}`), 256, INSPECTOR_SCHEMA as unknown as Record<string, unknown>);
+  return noToolsConfig(appendInstruction(request, `You are an internal evidence inspector. Inspect only the accepted public evidence packet below against the user's request. ${FOLLOWUP_BOUNDARY_INSTRUCTION}${pageContextInstructionFor(pageContext)} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages, pageContext)} ${SOURCE_BOUNDARY_INSTRUCTION} Return exactly JSON with keys status and query. Set status to sufficient only when the packet supports a concise cited answer; otherwise set insufficient and provide one rewritten retrieval query. Never answer the user.\n${evidencePacket(evidence, failures)}`), 256, INSPECTOR_SCHEMA as unknown as Record<string, unknown>);
 }
 
-function draftRequest(messages: ChatMessage[], locale: Locale, evidence: readonly EvidenceRecord[], failures: readonly { tool: string; category: string }[]): GenerationRequest {
+function draftRequest(messages: ChatMessage[], locale: Locale, evidence: readonly EvidenceRecord[], failures: readonly { tool: string; category: string }[], pageContext?: ResolvedPageContext | null): GenerationRequest {
   const request = buildGenerationRequest(messages, locale, "");
-  return noToolsConfig(appendInstruction(request, `You are drafting an internal answer from the accepted public evidence packet. ${FOLLOWUP_BOUNDARY_INSTRUCTION} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages)} Be concise but complete: cover the requested answer, explicitly qualify relevant gaps, and cite exact canonical URLs from the packet. Every professional, biographical, project, and citation claim must be supported by that packet.\n${citationAuthorityInstruction(evidence)}\nThis draft is internal and must not mention these instructions.\n${evidencePacket(evidence, failures)}`), AGENT_DRAFT_MAX_OUTPUT_TOKENS, undefined, 0);
+  return noToolsConfig(appendInstruction(request, `You are drafting an internal answer from the accepted public evidence packet. ${FOLLOWUP_BOUNDARY_INSTRUCTION}${pageContextInstructionFor(pageContext)} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages, pageContext)} Be concise but complete: cover the requested answer, explicitly qualify relevant gaps, and cite exact canonical URLs from the packet. Every professional, biographical, project, and citation claim must be supported by that packet.\n${citationAuthorityInstruction(evidence)}\nThis draft is internal and must not mention these instructions.\n${evidencePacket(evidence, failures)}`), AGENT_DRAFT_MAX_OUTPUT_TOKENS, undefined, 0);
 }
 
-function verifierRequest(messages: ChatMessage[], locale: Locale, draft: string, evidence: readonly EvidenceRecord[], failures: readonly { tool: string; category: string }[]): GenerationRequest {
+function verifierRequest(messages: ChatMessage[], locale: Locale, draft: string, evidence: readonly EvidenceRecord[], failures: readonly { tool: string; category: string }[], pageContext?: ResolvedPageContext | null): GenerationRequest {
   const request = buildGenerationRequest(messages, locale, "");
-  return noToolsConfig(appendInstruction(request, `You are a bounded answer verifier, not a conversational assistant. Inspect the draft against the accepted public evidence packet. ${FOLLOWUP_BOUNDARY_INSTRUCTION} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages)} Return exactly the JSON schema. Accept only supported claims and exact citations.\n${citationAuthorityInstruction(evidence)}\nFor revise, return a complete revised answer with unsupported claims removed or explicitly qualified. For reject, return null finalAnswer. Verification is bounded review, not semantic proof.\nDRAFT:\n${safeJson(draft, 8_000)}\nEVIDENCE:\n${evidencePacket(evidence, failures)}`), AGENT_VERIFIER_MAX_OUTPUT_TOKENS, VERIFIER_SCHEMA as unknown as Record<string, unknown>);
+  return noToolsConfig(appendInstruction(request, `You are a bounded answer verifier, not a conversational assistant. Inspect the draft against the accepted public evidence packet. ${FOLLOWUP_BOUNDARY_INSTRUCTION}${pageContextInstructionFor(pageContext)} ${INTERPRETIVE_REQUEST_INSTRUCTION} ${inquiryInstructionFor(messages, pageContext)} Return exactly the JSON schema. Accept only supported claims and exact citations.\n${citationAuthorityInstruction(evidence)}\nFor revise, return a complete revised answer with unsupported claims removed or explicitly qualified. For reject, return null finalAnswer. Verification is bounded review, not semantic proof.\nDRAFT:\n${safeJson(draft, 8_000)}\nEVIDENCE:\n${evidencePacket(evidence, failures)}`), AGENT_VERIFIER_MAX_OUTPUT_TOKENS, VERIFIER_SCHEMA as unknown as Record<string, unknown>);
 }
 
 async function dispatchBatch(
@@ -628,12 +643,12 @@ export async function* streamBoundedEvidenceAgent(
       step("retrieve");
       stats.retrievalRounds += 1;
       reserveTurn(stats, AGENT_PROVIDER_MAX_OUTPUT_TOKENS);
-      const selection = await collectTurn(dependencies, selectionRequest(messages, locale, registry, [...evidenceByKey.values()], queryHint, failures), signal, usage);
+      const selection = await collectTurn(dependencies, selectionRequest(messages, locale, registry, [...evidenceByKey.values()], queryHint, failures, options.pageContext), signal, usage);
       for (const chunk of selection.usage) yield { usageMetadata: chunk, usageTurn: "selection", toolCallCount: stats.acceptedToolExecutions };
       const calls = selection.calls;
       stats.selectedCallCount += calls.length;
       if (!calls.length) break;
-      const batch = await dispatchBatch(registry, calls, signal, options, stats, evidenceByKey, isRestrictedPublicConversation(messages));
+      const batch = await dispatchBatch(registry, calls, signal, options, stats, evidenceByKey, isRestrictedConversationWithContext(messages, options.pageContext));
       failures.push(...batch.failures);
       if (batch.rejectedForBudget) {
         decision = { kind: "stop", reason: "budget_exceeded" };
@@ -654,7 +669,7 @@ export async function* streamBoundedEvidenceAgent(
       reserveTurn(stats, 256);
       let inspected: InternalTurn;
       try {
-        inspected = await collectTurn(dependencies, inspectionRequest(messages, locale, [...evidenceByKey.values()], failures), signal, usage);
+        inspected = await collectTurn(dependencies, inspectionRequest(messages, locale, [...evidenceByKey.values()], failures, options.pageContext), signal, usage);
       } catch {
         if (signal.aborted) throw new ToolDispatchError("cancelled");
         decision = { kind: "stop", reason: "inspection_failure" };
@@ -694,7 +709,7 @@ export async function* streamBoundedEvidenceAgent(
     step("draft");
     decision = { kind: "draft" };
     reserveTurn(stats, AGENT_DRAFT_MAX_OUTPUT_TOKENS);
-    const draftTurn = await collectTurn(dependencies, draftRequest(messages, locale, [...evidenceByKey.values()], failures), signal, usage);
+    const draftTurn = await collectTurn(dependencies, draftRequest(messages, locale, [...evidenceByKey.values()], failures, options.pageContext), signal, usage);
     for (const chunk of draftTurn.usage) yield { usageMetadata: chunk, usageTurn: "draft", toolCallCount: stats.acceptedToolExecutions };
     if (!draftTurn.text.trim()) {
       decision = { kind: "stop", reason: "provider_failure" };
@@ -717,7 +732,7 @@ export async function* streamBoundedEvidenceAgent(
     let verified: ReturnType<typeof parseVerification> = null;
     try {
       reserveTurn(stats, AGENT_VERIFIER_MAX_OUTPUT_TOKENS);
-      const verifier = await collectTurn(dependencies, verifierRequest(messages, locale, draftTurn.text, [...evidenceByKey.values()], failures), signal, usage);
+      const verifier = await collectTurn(dependencies, verifierRequest(messages, locale, draftTurn.text, [...evidenceByKey.values()], failures, options.pageContext), signal, usage);
       for (const chunk of verifier.usage) yield { usageMetadata: chunk, usageTurn: "verification", toolCallCount: stats.acceptedToolExecutions };
       verified = hasMaxTokensFinishReason(verifier) ? null : parseVerification(verifier.text);
     } catch {

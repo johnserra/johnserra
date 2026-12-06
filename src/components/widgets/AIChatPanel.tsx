@@ -432,10 +432,17 @@ export function AIChatPanel({ isOpen, onClose, onReady }: AIChatPanelProps) {
       const history = boundedApiHistory(filterChatHistory([...messages, userMsg]));
       if (!history) throw new Error("INPUT_TOO_LARGE");
 
+      const pagePath = typeof window !== "undefined" && window.location.pathname
+        ? window.location.pathname
+        : undefined;
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Chat-Session": sessionId() },
-        body: JSON.stringify({ messages: history, locale }),
+        body: JSON.stringify({
+          messages: history,
+          locale,
+          ...(pagePath ? { pagePath } : {}),
+        }),
         signal: requestAbort.signal,
       });
 

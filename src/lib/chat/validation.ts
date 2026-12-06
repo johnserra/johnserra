@@ -30,6 +30,7 @@ export type ChatErrorCode =
 export interface ValidChatRequest {
   messages: ChatMessage[];
   locale: Locale;
+  pagePath?: string;
 }
 
 export interface ChatValidationFailure {
@@ -79,6 +80,18 @@ export function parseChatJson(text: string): { ok: true; value: unknown } | { ok
   }
 }
 
+const CHAT_MAX_PAGE_PATH_LENGTH = 256;
+const SAFE_PAGE_PATH_PATTERN = /^\/(?:[a-zA-Z0-9._~/-]*)$/u;
+
+function normalizePagePath(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > CHAT_MAX_PAGE_PATH_LENGTH) return null;
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("..")) return null;
+  if (!SAFE_PAGE_PATH_PATTERN.test(trimmed)) return null;
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/u, "") : trimmed;
+}
+
 export function validateChatRequest(value: unknown, bodyBytes?: number): ChatValidationResult {
   if (bodyBytes !== undefined && bodyBytes > CHAT_MAX_BODY_BYTES) {
     return failure("BODY_TOO_LARGE", "The request body is too large.", 413);
@@ -86,8 +99,19 @@ export function validateChatRequest(value: unknown, bodyBytes?: number): ChatVal
   if (!isRecord(value)) {
     return failure("INVALID_REQUEST", "The request must be a JSON object.");
   }
-  if (!hasExactKeys(value, ["messages", "locale"])) {
-    return failure("INVALID_REQUEST", "The request must contain only messages and locale.");
+  const hasPagePath = Object.prototype.hasOwnProperty.call(value, "pagePath") && value.pagePath !== undefined;
+  const allowedKeys = hasPagePath ? ["messages", "locale", "pagePath"] : ["messages", "locale"];
+  if (!hasExactKeys(value, allowedKeys)) {
+    return failure("INVALID_REQUEST", "The request must contain only messages, locale, and an optional pagePath.");
+  }
+
+  let pagePath: string | undefined;
+  if (hasPagePath) {
+    const normalized = normalizePagePath(value.pagePath);
+    if (!normalized) {
+      return failure("INVALID_REQUEST", "pagePath must be a valid relative site path.");
+    }
+    pagePath = normalized;
   }
 
   if (value.locale !== "en" && value.locale !== "tr") {
@@ -132,5 +156,12 @@ export function validateChatRequest(value: unknown, bodyBytes?: number): ChatVal
     return failure("INPUT_TOO_LARGE", "The conversation is too large.", 413);
   }
 
-  return { ok: true, value: { messages, locale: value.locale } };
+  return {
+    ok: true,
+    value: {
+      messages,
+      locale: value.locale,
+      ...(pagePath ? { pagePath } : {}),
+    },
+  };
 }

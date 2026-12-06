@@ -12,12 +12,14 @@ import {
   CHAT_TOOL_DEADLINES_MS,
   CHAT_TOOL_RESULT_BYTES,
   utf8ByteLength,
+  utf8Prefix,
 } from "./limits";
 
 export const CHAT_TOOL_NAMES = [
   "search_knowledge",
   "get_cv_timeline",
   "get_project_details",
+  "get_article_details",
   "list_articles",
   "get_contact_options",
 ] as const;
@@ -71,6 +73,19 @@ export interface ProjectDetailsResult {
   citations: ToolCitation[];
 }
 
+export interface ArticleDetailsResult {
+  kind: "get_article_details";
+  article: {
+    title: string;
+    slug: string;
+    summary: string | null;
+    date: string | null;
+    details: string;
+    citation: ToolCitation;
+  };
+  citations: ToolCitation[];
+}
+
 export interface ArticleSummary {
   title: string;
   slug: string;
@@ -103,6 +118,7 @@ export type ChatToolResult =
   | SearchKnowledgeResult
   | CvTimelineResult
   | ProjectDetailsResult
+  | ArticleDetailsResult
   | ArticleListResult
   | ContactOptionsResult;
 
@@ -110,6 +126,7 @@ export interface ChatToolDataSources {
   searchKnowledge(args: { query: string; locale: Locale }, signal: AbortSignal): Promise<readonly SearchKnowledgeMatch[]>;
   loadCv(signal: AbortSignal): Promise<CvDocument>;
   getProject(slug: string, locale: Locale, signal: AbortSignal): Promise<SiteContentItem | null>;
+  getArticle?(slug: string, locale: Locale, signal: AbortSignal): Promise<SiteContentItem | null>;
   listArticles(locale: Locale, signal: AbortSignal): Promise<readonly SiteContentItem[]>;
   getContactOptions(locale: Locale, signal: AbortSignal): Promise<readonly ContactOption[]>;
 }
@@ -224,6 +241,20 @@ const PROJECT_SCHEMA = {
   additionalProperties: false,
 };
 
+const ARTICLE_DETAILS_SCHEMA = {
+  type: "object",
+  properties: {
+    title: { type: "string", minLength: 1, maxLength: 500 },
+    slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", minLength: 1, maxLength: 100 },
+    summary: { type: ["string", "null"], maxLength: 2_000 },
+    date: { type: ["string", "null"], maxLength: 100 },
+    details: { type: "string", maxLength: 12_000 },
+    citation: CITATION_SCHEMA,
+  },
+  required: ["title", "slug", "summary", "date", "details", "citation"],
+  additionalProperties: false,
+};
+
 const ARTICLE_SCHEMA = {
   type: "object",
   properties: {
@@ -280,6 +311,17 @@ const PROJECT_RESULT_SCHEMA = {
     citations: { type: "array", items: CITATION_SCHEMA },
   },
   required: ["kind", "project", "citations"],
+  additionalProperties: false,
+};
+
+const ARTICLE_DETAILS_RESULT_SCHEMA = {
+  type: "object",
+  properties: {
+    kind: { type: "string", enum: ["get_article_details"] },
+    article: ARTICLE_DETAILS_SCHEMA,
+    citations: { type: "array", items: CITATION_SCHEMA },
+  },
+  required: ["kind", "article", "citations"],
   additionalProperties: false,
 };
 
@@ -358,6 +400,12 @@ export const CHAT_TOOL_DECLARATIONS: readonly FunctionDeclaration[] = [
     responseJsonSchema: PROJECT_RESULT_SCHEMA,
   },
   {
+    name: "get_article_details",
+    description: "Read bounded public content for one published blog article by its public slug.",
+    parametersJsonSchema: exactObject({ slug: { type: "string", pattern: "^[a-z0-9]+(?:-[a-z0-9]+)*$", maxLength: 100 }, locale: localeSchema }, ["slug", "locale"]),
+    responseJsonSchema: ARTICLE_DETAILS_RESULT_SCHEMA,
+  },
+  {
     name: "list_articles",
     description: "List one deterministically slug-ordered page of published public articles. The first page may not contain every article: follow nextCursor until it is null. The opaque cursor continues monotonically through the current ordering; restart to see newly inserted earlier slugs. Offset is available for bounded random access and cannot be combined with cursor.",
     parametersJsonSchema: exactObject({
@@ -431,6 +479,11 @@ function projectSlugFromUrl(value: string): string | null {
   return match?.[1] ?? null;
 }
 
+function articleSlugFromUrl(value: string): string | null {
+  const match = value.match(/^https:\/\/johnserra\.com(?:\/tr)?\/blog\/([a-z0-9]+(?:-[a-z0-9]+)*)$/u);
+  return match?.[1] ?? null;
+}
+
 function isCitation(value: unknown, allowExternalContactUrls = false): value is ToolCitation {
   return isRecord(value)
     && exactKeys(value, ["title", "url"])
@@ -473,6 +526,20 @@ function isProject(value: unknown): value is ProjectDetailsResult["project"] {
     && value.details.length <= 12_000
     && isCitation(value.citation)
     && projectSlugFromUrl(value.citation.url) === value.slug;
+}
+
+function isArticleDetails(value: unknown): value is ArticleDetailsResult["article"] {
+  return isRecord(value)
+    && exactKeys(value, ["title", "slug", "summary", "date", "details", "citation"])
+    && nonEmptyString(value.title, 500)
+    && nonEmptyString(value.slug, 100)
+    && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(value.slug)
+    && nullableString(value.summary, 2_000)
+    && nullableString(value.date, 100)
+    && typeof value.details === "string"
+    && value.details.length <= 12_000
+    && isCitation(value.citation)
+    && articleSlugFromUrl(value.citation.url) === value.slug;
 }
 
 function isArticle(value: unknown): value is ArticleSummary {
@@ -531,6 +598,13 @@ export function validateChatToolResult(name: ChatToolName, value: unknown): Chat
     && isCitationArray(value.citations)) {
     return value as unknown as ProjectDetailsResult;
   }
+  if (name === "get_article_details"
+    && exactKeys(value, ["kind", "article", "citations"])
+    && value.kind === name
+    && isArticleDetails(value.article)
+    && isCitationArray(value.citations)) {
+    return value as unknown as ArticleDetailsResult;
+  }
   if (name === "list_articles"
     && exactKeys(value, ["kind", "articles", "citations", "total", "nextCursor"])
     && value.kind === name
@@ -563,7 +637,7 @@ export function validateToolArguments(name: string, value: unknown): ToolArgumen
       ? { query: value.query, locale: selectedLocale }
       : null;
   }
-  if (name === "get_project_details" && exactKeys(value, ["slug", "locale"])) {
+  if ((name === "get_project_details" || name === "get_article_details") && exactKeys(value, ["slug", "locale"])) {
     const selectedLocale = locale(value.locale);
     return selectedLocale && nonEmptyString(value.slug, 100) && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value.slug)
       ? { slug: value.slug, locale: selectedLocale }
@@ -641,6 +715,37 @@ function truncateCodePoints(value: string, maximum: number): string {
   return `${points.slice(0, Math.max(0, maximum - 1)).join("")}…`;
 }
 
+function extractBoundedArticleText(item: SiteContentItem, maxBytes = 9_000): string {
+  let text = item.content;
+  if (item.format === "html") {
+    text = text
+      .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/giu, " ")
+      .replace(/<\/(?:p|div|li|h[1-6]|blockquote|tr|section|article)>/giu, "\n\n")
+      .replace(/<br\s*\/?>/giu, "\n")
+      .replace(/<[^>]+>/gu, " ")
+      .replace(/&nbsp;/giu, " ")
+      .replace(/&amp;/giu, "&")
+      .replace(/&lt;/giu, "<")
+      .replace(/&gt;/giu, ">")
+      .replace(/&quot;/giu, "\"")
+      .replace(/&#(?:39|039|x27);/giu, "'")
+      .replace(/&#8217;|&rsquo;/giu, "’")
+      .replace(/&#8216;|&lsquo;/giu, "‘")
+      .replace(/&#8220;|&ldquo;/giu, "“")
+      .replace(/&#8221;|&rdquo;/giu, "”")
+      .replace(/&#8211;|&ndash;/giu, "–")
+      .replace(/&#8212;|&mdash;/giu, "—");
+  }
+  const normalized = text
+    .replace(/\r\n/gu, "\n")
+    .replace(/[ \t]+\n/gu, "\n")
+    .replace(/\n{3,}/gu, "\n\n")
+    .replace(/[ \t]{2,}/gu, " ")
+    .trim();
+  if (utf8ByteLength(normalized) <= maxBytes) return normalized;
+  return `${utf8Prefix(normalized, Math.max(0, maxBytes - 4)).trimEnd()}…`;
+}
+
 function compactArticle(item: SiteContentItem, selectedLocale: Locale): ArticleSummary {
   const title = truncateCodePoints(titleFor(item), 120);
   const citation = { title, url: canonicalSiteUrl(selectedLocale, "blog", item.slug) };
@@ -700,6 +805,26 @@ export function createChatToolRegistry(sources: ChatToolDataSources): ToolRegist
           slug: item.slug,
           summary: summaryFor(item),
           details: item.content,
+          citation,
+        },
+        citations: [citation],
+      };
+    },
+    async get_article_details(args, signal) {
+      if (!("slug" in args)) throw new ToolDispatchError("invalid_arguments");
+      const item = sources.getArticle
+        ? await sources.getArticle(args.slug, args.locale, signal)
+        : (await sources.listArticles(args.locale, signal)).find((candidate) => candidate.slug === args.slug) ?? null;
+      if (!item) throw new ToolDispatchError("handler_failure");
+      const citation = { title: titleFor(item), url: canonicalSiteUrl(args.locale, "blog", item.slug) };
+      return {
+        kind: "get_article_details",
+        article: {
+          title: citation.title,
+          slug: item.slug,
+          summary: summaryFor(item),
+          date: typeof item.frontmatter.date === "string" ? truncateCodePoints(item.frontmatter.date, 100) : null,
+          details: extractBoundedArticleText(item),
           citation,
         },
         citations: [citation],
@@ -792,6 +917,7 @@ export function summarizeAcceptedToolResult(result: ChatToolResult): {
   if (result.kind === "search_knowledge") resultCount = result.evidence.length;
   if (result.kind === "get_cv_timeline") resultCount = result.entries.length;
   if (result.kind === "get_project_details") resultCount = 1;
+  if (result.kind === "get_article_details") resultCount = 1;
   if (result.kind === "list_articles") resultCount = result.articles.length;
   if (result.kind === "get_contact_options") resultCount = result.options.length;
   return { kind: result.kind, resultCount, citationCount: result.citations.length };

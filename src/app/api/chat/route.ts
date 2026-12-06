@@ -1,6 +1,6 @@
 import { CHAT_MODEL } from "@/lib/chat/core";
 import { streamBoundedEvidenceAgent, type AgentStopReason } from "@/lib/chat/agent-loop";
-import { serverChatDependencies, serverChatToolRegistry, consumeChatRateLimit } from "@/lib/chat/server";
+import { serverChatDependencies, serverChatToolRegistry, consumeChatRateLimit, resolveServerPageContext } from "@/lib/chat/server";
 import {
   CHAT_MAX_OUTPUT_BYTES,
   CHAT_MAX_BODY_BYTES,
@@ -154,6 +154,9 @@ export async function POST(req: Request) {
     }
 
     trace.setModel(CHAT_MODEL);
+    const pageContext = validated.value.pagePath
+      ? await resolveServerPageContext(validated.value.pagePath, validated.value.locale)
+      : null;
 
     const linkedModelController = createLinkedAbortController(req.signal);
     let streamCancelled = false;
@@ -182,6 +185,7 @@ export async function POST(req: Request) {
                 correlationId: trace.correlationId,
                 logger: console,
                 onAgentTrace: trace.recordAgentTrace,
+                pageContext,
               },
             ),
             { stage: "model", deadlineMs: AGENT_OVERALL_DEADLINE_MS, signal: linkedModelController.signal },

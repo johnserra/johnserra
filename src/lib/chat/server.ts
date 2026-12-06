@@ -21,6 +21,8 @@ import {
 } from "./limits";
 import { ChatRateLimitServiceError, hashChatIdentities, hasUsableRateLimitSecret } from "./rate-limit";
 import { createChatToolRegistry, type ChatToolDataSources } from "./tools";
+import { resolvePageContext, type ResolvedPageContext } from "./page-context";
+import type { Locale } from "@/types";
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -71,6 +73,9 @@ const toolDataSources: ChatToolDataSources = {
   async getProject(slug, locale) {
     return getSiteContentBySlug("projects", slug, locale);
   },
+  async getArticle(slug, locale) {
+    return getSiteContentBySlug("blog", slug, locale);
+  },
   async listArticles(locale) {
     return getAllSiteContent("blog", locale);
   },
@@ -85,6 +90,16 @@ const toolDataSources: ChatToolDataSources = {
 };
 
 export const serverChatToolRegistry = createChatToolRegistry(toolDataSources);
+
+export async function resolveServerPageContext(
+  pagePath: string | undefined,
+  locale: Locale,
+): Promise<ResolvedPageContext | null> {
+  return resolvePageContext(pagePath, locale, {
+    getArticle: (slug, targetLocale) => getSiteContentBySlug("blog", slug, targetLocale),
+    getProject: (slug, targetLocale) => getSiteContentBySlug("projects", slug, targetLocale),
+  });
+}
 
 export interface ChatRateLimitResult {
   allowed: boolean;

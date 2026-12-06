@@ -45,6 +45,7 @@ export const CHAT_TOOL_DEADLINES_MS = {
   search_knowledge: 10_000,
   get_cv_timeline: 4_000,
   get_project_details: 4_000,
+  get_article_details: 4_000,
   list_articles: 4_000,
   get_contact_options: 2_000,
 } as const;
@@ -52,6 +53,7 @@ export const CHAT_TOOL_RESULT_BYTES = {
   search_knowledge: 12 * 1024,
   get_cv_timeline: 12 * 1024,
   get_project_details: 12 * 1024,
+  get_article_details: 12 * 1024,
   list_articles: 8 * 1024,
   get_contact_options: 2 * 1024,
 } as const;

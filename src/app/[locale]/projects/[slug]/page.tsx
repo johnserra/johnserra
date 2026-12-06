@@ -9,6 +9,8 @@ import { projectsPath } from "@/lib/routes";
 import { getProjectMetadataPaths } from "@/lib/project-metadata";
 import { Header } from "@/components/layout/Header";
 import { Footer } from "@/components/layout/Footer";
+import { AIChatWidget } from "@/components/widgets/AIChatWidget";
+import { isChatEligibleArticle } from "@/lib/chat/public-boundaries";
 import { ProseLayout } from "@/components/ui/ProseLayout";
 import { Callout } from "@/components/ui/Callout";
 import { WordPressContent } from "@/components/ui/WordPressContent";
@@ -171,6 +173,13 @@ export default async function ProjectCaseStudy({ params }: Props) {
         </div>
       </main>
       <Footer />
+      {isChatEligibleArticle({
+        categories: content.frontmatter.categories,
+        tags: content.frontmatter.tags,
+        slug,
+        title: content.frontmatter.title,
+        restricted: content.frontmatter.chatRestricted === true,
+      }) ? <AIChatWidget /> : null}
     </>
   );
 }
